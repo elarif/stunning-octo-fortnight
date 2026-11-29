@@ -1,4 +1,4 @@
-const CACHE_NAME = 'gotfive-v52';
+const CACHE_NAME = 'gotfive-v53';
 const ASSETS = [
   './',
   './index.html',

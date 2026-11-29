@@ -28,7 +28,7 @@ import {
   t,
 } from './i18n.js';
 import { randomSeed } from './rng.js';
-import { clearSave, loadGame, readSaveMeta, saveGame } from './storage.js';
+import { loadGame, readSaveMeta, saveGame } from './storage.js';
 import { COMMIT } from './version.js';
 
 const root = document.getElementById('app');
@@ -42,7 +42,6 @@ const app = {
   setup: { mode: 'local', count: 2, names: ['', '', '', ''], starting: 0 },
   selectedTile: null,
   claimOpen: false,
-  ficheOpen: false,
   menuOpen: false,
   revealOpen: false,
   draftSlot: null,
@@ -61,6 +60,10 @@ const app = {
   reviewPov: null,
   reviewStep: 0,
   tutorialStep: 0,
+  undoStack: [],
+  tutorialReturn: null,
+  botFast: false,
+  botFailed: false,
 };
 
 function appendChildren(node, children) {
@@ -149,6 +152,153 @@ function backTile(tileData) {
     h('span', { class: 'tile-glyph', text: tileData.symbol }),
     h('span', { class: 'tile-question', text: '?' }),
   );
+}
+
+function errorMessage(error) {
+  if (error?.code) {
+    const key = `ux.err.${error.code}`;
+    const translated = t(key);
+    if (translated !== key) return translated;
+  }
+  return error?.message ?? String(error);
+}
+
+function pushUndo() {
+  if (!app.game) return;
+  app.undoStack.push(structuredClone(app.game));
+}
+
+function undoLast() {
+  const previous = app.undoStack.pop();
+  if (!previous) return;
+  app.game = previous;
+  app.notice = t('ux.undoDone');
+  app.draftError = null;
+  app.claimOpen = false;
+  persist();
+  render();
+}
+
+function dismissUndo() {
+  app.undoStack = [];
+  renderUndoToast();
+}
+
+function renderUndoToast() {
+  const existing = root.querySelector('.gf-undo-toast');
+  if (existing) existing.remove();
+  if (!app.undoStack.length || !['turn', 'notes', 'pass'].includes(app.screen)) return;
+  root.append(
+    h(
+      'div',
+      { class: 'gf-undo-toast', role: 'status' },
+      h('span', { class: 'gf-undo-label', text: t('ux.undoLabel') }),
+      h('button', { class: 'gf-undo-btn', type: 'button', onclick: undoLast }, t('ux.undoButton')),
+      h(
+        'button',
+        {
+          class: 'gf-undo-close',
+          type: 'button',
+          'aria-label': t('common.close'),
+          onclick: dismissUndo,
+        },
+        '✕',
+      ),
+    ),
+  );
+}
+
+function gfSteps() {
+  const current = {
+    [PHASES.REVEAL]: 0,
+    [PHASES.CHOOSE_TILE]: 1,
+    [PHASES.CHOOSE_CLUE]: 2,
+    [PHASES.COMPARE_SLOT]: 2,
+    [PHASES.END]: 3,
+  }[app.game?.phase] ?? 0;
+  const labels = [t('ux.stepReveal'), t('ux.stepTile'), t('ux.stepClue'), t('ux.stepEnd')];
+  return h(
+    'div',
+    { class: 'gf-steps', 'aria-label': t('ux.stepsAria') },
+    labels.map((label, index) =>
+      h('span', {
+        class: `gf-step${index === current ? ' is-current' : ''}${index < current ? ' is-done' : ''}`,
+        'aria-current': index === current ? 'step' : null,
+        text: `${index + 1} ${label}`,
+      }),
+    ),
+  );
+}
+
+function gfDraftRow(player) {
+  return h(
+    'div',
+    { class: 'gf-fiche-draft' },
+    h('span', { class: 'gf-fiche-draft-label', text: t('sheet.draft') }),
+    h(
+      'div',
+      { class: 'draft-row' },
+      Array.from({ length: 5 }, (_, index) => {
+        const { candidates, options } = draftOptions(player, index);
+        return h(
+          'select',
+          {
+            class: 'draft-select',
+            'data-index': String(index),
+            dataset: { focusKey: `fiche-draft-${index}` },
+            'aria-label': t('sheet.draftAria', {
+              ordinal: ordinal(index + 1),
+              color: colorName(tile(player.stand[index]).color),
+            }),
+            disabled: candidates.length <= 1,
+            onchange: (event) => {
+              pushUndo();
+              player.draft[index] = event.target.value;
+              persist();
+              render();
+            },
+          },
+          options,
+        );
+      }),
+    ),
+  );
+}
+
+function savedMetaLabel(saved) {
+  if (!saved?.savedAt || !Array.isArray(saved.playerNames)) return null;
+  let date;
+  try {
+    date = new Date(saved.savedAt).toLocaleDateString(getLanguage());
+  } catch {
+    return null;
+  }
+  if (!date || date === 'Invalid Date') return null;
+  return t('ux.continueMeta', {
+    names: saved.playerNames.join(', '),
+    turn: saved.turn,
+    date,
+  });
+}
+
+function quitGame() {
+  if (!window.confirm(t('ux.quitConfirm'))) return;
+  goHome();
+}
+
+function skipBotWait() {
+  app.botFast = true;
+  clearBotTimer();
+  if (app.screen !== 'bot') return;
+  scheduleBotStep(0);
+}
+
+function retryBot() {
+  app.botFailed = false;
+  app.botFast = true;
+  clearBotTimer();
+  if (app.screen !== 'bot') return;
+  scheduleBotStep(0);
 }
 
 function renderLangSwitcher() {
@@ -270,6 +420,10 @@ function applyBotAction(game, action) {
 function runBotStep() {
   app.botTimer = null;
   if (!app.game || app.screen !== 'bot') return;
+  if (app.game.phase !== PHASES.GAME_OVER && currentPlayer(app.game).id !== app.botPlayerId) {
+    enterCurrentTurn();
+    return;
+  }
   if (app.game.phase === PHASES.GAME_OVER) {
     enterCurrentTurn();
     return;
@@ -285,7 +439,8 @@ function runBotStep() {
   try {
     action = chooseBotAction(buildBotView(app.game, player.id));
   } catch (error) {
-    app.botMessage = t('bot.error', { message: error.message });
+    app.botFailed = true;
+    app.botMessage = t('bot.error', { message: errorMessage(error) });
     render();
     return;
   }
@@ -293,6 +448,7 @@ function runBotStep() {
   try {
     app.game = applyBotAction(app.game, action);
     app.botMessage = botActionMessage(action);
+    app.botFailed = false;
     persist();
 
     if (app.game.phase === PHASES.GAME_OVER) {
@@ -308,12 +464,13 @@ function runBotStep() {
       currentPlayer(app.game).id === player.id && !app.game.players[player.id].eliminated;
     render();
     if (stillBotTurn) {
-      scheduleBotStep(700);
+      scheduleBotStep(app.botFast ? 0 : 700);
     } else {
-      app.botTimer = setTimeout(enterCurrentTurn, 700);
+      app.botTimer = setTimeout(enterCurrentTurn, app.botFast ? 0 : 700);
     }
   } catch (error) {
-    app.botMessage = t('bot.error', { message: error.message });
+    app.botFailed = true;
+    app.botMessage = t('bot.error', { message: errorMessage(error) });
     render();
   }
 }
@@ -324,6 +481,7 @@ function scheduleBotStep(delay = 700) {
 }
 
 function resetTurnUi() {
+  app.undoStack = [];
   app.menuOpen = false;
   app.revealOpen = false;
   app.draftSlot = null;
@@ -333,8 +491,8 @@ function resetTurnUi() {
 
 function enterCurrentTurn() {
   clearBotTimer();
+  app.botFast = false;
   app.claimOpen = false;
-  app.ficheOpen = false;
   app.selectedTile = null;
   resetTurnUi();
 
@@ -384,7 +542,6 @@ function goHome() {
   app.game = null;
   app.screen = 'home';
   app.claimOpen = false;
-  app.ficheOpen = false;
   app.selectedTile = null;
   resetTurnUi();
   app.notice = null;
@@ -394,6 +551,8 @@ function goHome() {
 }
 
 function openTutorial() {
+  app.tutorialReturn = app.game ? app.screen : null;
+  app.menuOpen = false;
   app.tutorialStep = 0;
   app.screen = 'tutorial';
   app.langOpen = false;
@@ -402,8 +561,10 @@ function openTutorial() {
 }
 
 function closeTutorial() {
-  app.screen = 'home';
+  app.screen = app.tutorialReturn ?? 'home';
+  app.tutorialReturn = null;
   app.tutorialStep = 0;
+  if (app.screen === 'turn' && app.privacy) app.screen = 'pass';
   render();
   window.scrollTo(0, 0);
 }
@@ -418,15 +579,13 @@ function requestNewGame() {
   const inProgress = app.game
     ? app.game.phase !== PHASES.GAME_OVER
     : app.saved && app.saved.phase !== PHASES.GAME_OVER;
-  if (inProgress && !window.confirm('Une partie est en cours. La remplacer ?')) return;
+  if (inProgress && !window.confirm(t('ux.confirmNewGame'))) return;
   clearBotTimer();
-  clearSave();
   app.game = null;
   app.saved = null;
   app.screen = 'setup';
   app.privacy = true;
   app.claimOpen = false;
-  app.ficheOpen = false;
   app.selectedTile = null;
   resetTurnUi();
   app.notice = null;
@@ -447,7 +606,6 @@ function continueGame() {
   }
   app.game = game;
   app.claimOpen = false;
-  app.ficheOpen = false;
   app.selectedTile = null;
   resetTurnUi();
   app.notice = null;
@@ -479,7 +637,6 @@ function startGame() {
   app.game = game;
   app.notice = null;
   app.claimOpen = false;
-  app.ficheOpen = false;
   app.selectedTile = null;
   resetTurnUi();
   app.botPlayerId = null;
@@ -496,7 +653,6 @@ function startTurn() {
   app.privacy = false;
   app.notice = null;
   app.selectedTile = null;
-  app.ficheOpen = false;
   resetTurnUi();
   render();
 }
@@ -506,7 +662,6 @@ function openRules() {
   app.rulesReturn = { screen: app.screen };
   app.screen = 'rules';
   app.claimOpen = false;
-  app.ficheOpen = false;
   app.menuOpen = false;
   app.revealOpen = false;
   app.draftSlot = null;
@@ -523,12 +678,13 @@ function closeRules() {
 
 function runAction(action) {
   try {
+    pushUndo();
     app.game = action(app.game);
     app.notice = null;
     persist();
     render();
   } catch (error) {
-    app.notice = error.message;
+    app.notice = errorMessage(error);
     render();
   }
 }
@@ -563,6 +719,7 @@ function clearSelectedTile() {
 
 function doChooseClue(type) {
   try {
+    pushUndo();
     let game = app.game;
     if (game.phase === PHASES.CHOOSE_TILE) {
       if (app.selectedTile === null) return;
@@ -580,7 +737,7 @@ function doChooseClue(type) {
     render();
     focusSelector(type === 'compare' ? '.gf-main-row .gf-main-card' : '.gf-end-turn, .gf-gotfive');
   } catch (error) {
-    app.notice = error.message;
+    app.notice = errorMessage(error);
     render();
   }
 }
@@ -598,7 +755,7 @@ function doCancelClue() {
     render();
     focusSelector('.gf-visible-row .tile');
   } catch (error) {
-    app.notice = error.message;
+    app.notice = errorMessage(error);
     render();
   }
 }
@@ -611,15 +768,7 @@ function doChooseCompareSlot(slot) {
   focusSelector('.gf-end-turn, .gf-gotfive');
 }
 
-function openFiche() {
-  app.ficheOpen = true;
-  render();
-}
 
-function closeFiche() {
-  app.ficheOpen = false;
-  render();
-}
 
 function doEndTurn() {
   try {
@@ -632,7 +781,7 @@ function doEndTurn() {
     persist();
     enterCurrentTurn();
   } catch (error) {
-    app.notice = error.message;
+    app.notice = errorMessage(error);
     render();
   }
 }
@@ -711,6 +860,7 @@ function setDraftValue(index, value) {
   app.draftError = null;
   app.notice = null;
   render();
+  focusSelector('.gf-main-row .gf-main-card');
 }
 
 function submitDraftValue(event) {
@@ -731,7 +881,17 @@ function submitDraftValue(event) {
     player.manual.includes(n)
   ) {
     app.draftError = t('gf.invalidValue');
-    render();
+    const modal = root.querySelector('.gf-draft-modal');
+    const form = modal?.querySelector('.gf-draft-form');
+    if (modal && form) {
+      let message = modal.querySelector('.gf-error');
+      if (!message) {
+        message = h('p', { class: 'gf-error', role: 'alert' });
+        form.after(message);
+      }
+      message.textContent = app.draftError;
+    }
+    input?.focus();
     return;
   }
   setDraftValue(index, n);
@@ -747,6 +907,7 @@ function clearManualMarks() {
   if (!game) return;
   const player = currentPlayer(game);
   if (!player || player.manual.length === 0) return;
+  pushUndo();
   player.manual = [];
   persist();
   render();
@@ -754,6 +915,7 @@ function clearManualMarks() {
 }
 
 function gfToggleManual(n, player) {
+  pushUndo();
   const set = new Set(player.manual);
   if (set.has(n)) set.delete(n);
   else set.add(n);
@@ -777,7 +939,6 @@ function openClaim() {
   if (!app.game || app.game.phase === PHASES.GAME_OVER) return;
   const player = currentPlayer(app.game);
   if (player.eliminated || player.hasClaimed) return;
-  app.ficheOpen = false;
   app.menuOpen = false;
   app.revealOpen = false;
   app.draftSlot = null;
@@ -793,6 +954,7 @@ function closeClaim() {
 
 function renderHome() {
   app.saved = readSaveMeta();
+  const savedMeta = savedMetaLabel(app.saved);
   return h(
     'main',
     { class: 'screen screen--home' },
@@ -812,7 +974,10 @@ function renderHome() {
         ? h(
             'button',
             { class: 'btn btn--secondary btn--wide', type: 'button', onclick: continueGame },
-            app.saved.phase === PHASES.GAME_OVER ? t('home.lastGame') : t('home.continue'),
+            h('strong', {
+              text: app.saved.phase === PHASES.GAME_OVER ? t('home.lastGame') : t('home.continue'),
+            }),
+            savedMeta ? h('span', { class: 'home-continue-meta', text: savedMeta }) : null,
           )
         : null,
       h('button', { class: 'btn btn--secondary btn--wide home-tutorial', type: 'button', onclick: openTutorial }, t('home.tutorial')),
@@ -899,7 +1064,7 @@ function tutorialFiche(step) {
             if (TUTORIAL_AUTO.has(cell.n)) classes.push('is-auto');
             if (TUTORIAL_MANUAL.has(cell.n)) classes.push('is-manual');
             if (cell.n === current) classes.push('is-current');
-            if (cell.n > 40) classes.push('is-offpage');
+            if (cell.n > 30) classes.push('is-offpage');
             return h(
               'span',
               {
@@ -916,7 +1081,7 @@ function tutorialFiche(step) {
     h(
       'div',
       { class: 'gf-fiche-foot' },
-      h('span', { class: 'gf-page-btn', text: t('gf.pageNext') }),
+      h('span', { class: 'gf-page-btn', text: t('ux.pageNext') }),
       h('span', { class: 'gf-order-btn is-active', text: `⇅ ${t('gf.orderHand')}` }),
       h('span', { class: 'gf-page-btn gf-clear-manual', text: t('sheet.clear') }),
       h(
@@ -936,7 +1101,7 @@ function tutorialFiche(step) {
         ),
       ),
     ),
-    h('p', { class: 'gf-fiche-hint', text: t('gf.crossHint') }),
+    h('p', { class: 'gf-fiche-hint', text: t('ux.crossHint') }),
   );
 }
 
@@ -964,7 +1129,7 @@ function tutorialVisiblePanel(step) {
         'span',
         { class: `gf-visible-help-step${choosing ? ' is-active' : ''}` },
         h('span', { class: 'gf-visible-help-key', 'aria-hidden': 'true', text: '›' }),
-        h('span', { text: t('gf.chooseVisibleHint') }),
+        h('span', { text: t('ux.selectVisibleHint') }),
       ),
     ),
     h(
@@ -985,7 +1150,7 @@ function tutorialVisiblePanel(step) {
             h('strong', { text: t('gf.chooseTileTitle', { n: 22 }) }),
             h('span', { class: 'gf-inline-cancel', text: t('common.change') }),
           ),
-          h('p', { class: 'gf-inline-hint', text: t('gf.chooseTileHint') }),
+          h('p', { class: 'gf-inline-hint', text: t('ux.selectTileHint') }),
           h(
             'div',
             { class: 'gf-clue-actions' },
@@ -1037,7 +1202,7 @@ function tutorialMainPanel(step) {
         h('span', { class: 'gf-gotfive-count', text: t('gf.claimCount', { n: 5 }) }),
       ),
     ),
-    h('p', { class: 'gf-main-hint', text: t('gf.tapHint') }),
+    h('p', { class: 'gf-main-hint', text: t('ux.tapHint') }),
   );
 }
 
@@ -1107,8 +1272,12 @@ function renderTutorial() {
         last
           ? h(
               'button',
-              { class: 'btn btn--primary tutorial-play', type: 'button', onclick: requestNewGame },
-              t('tutorial.play'),
+              {
+                class: 'btn btn--primary tutorial-play',
+                type: 'button',
+                onclick: app.tutorialReturn ? closeTutorial : requestNewGame,
+              },
+              app.tutorialReturn ? t('ux.back') : t('tutorial.play'),
             )
           : h(
               'button',
@@ -1324,6 +1493,7 @@ function renderPass() {
         t('pass.notes'),
       ),
       h('button', { class: 'btn btn--ghost btn--wide', type: 'button', onclick: openRules }, t('pass.rules')),
+      h('button', { class: 'btn btn--ghost btn--wide', type: 'button', onclick: quitGame }, t('ux.quit')),
     ),
     h('p', { class: 'fineprint', text: t('pass.fineprint') }),
   );
@@ -1340,7 +1510,7 @@ function renderNotes() {
       app.screen = 'pass';
       render();
     }, renderLangSwitcher()),
-    renderSheet(player),
+    gfFichePanel(player, { draft: true }),
     h('p', { class: 'fineprint' }, t('notes.fineprint')),
   );
 }
@@ -1381,6 +1551,15 @@ function renderBotTurn() {
       ),
       h('p', { class: 'bot-status' }, h('span', { class: 'bot-pulse', 'aria-hidden': 'true' }), app.botMessage ?? t('bot.thinking')),
       app.notice ? h('p', { class: 'notice', text: app.notice }) : null,
+    ),
+    h(
+      'div',
+      { class: 'bot-controls' },
+      h('button', { class: 'btn btn--ghost', type: 'button', onclick: skipBotWait }, t('ux.skip')),
+      app.botFailed
+        ? h('button', { class: 'btn btn--ghost', type: 'button', onclick: retryBot }, t('ux.retry'))
+        : null,
+      h('button', { class: 'btn btn--ghost', type: 'button', onclick: quitGame }, t('ux.quit')),
     ),
     h(
       'div',
@@ -1511,6 +1690,10 @@ function gfMainCard(player, index, options = {}) {
         color: colorName(color),
         value: value || t('sheet.none'),
       });
+  const candidates =
+    !options.demo && app.game && Number.isInteger(player.id)
+      ? remainingNumbers(player, index).length
+      : null;
   const attrs = {
     class: classes.join(' '),
     style: {
@@ -1518,7 +1701,8 @@ function gfMainCard(player, index, options = {}) {
       '--gf-card-ink': color.ink,
       '--gf-guide-delay': `${index * 0.12}s`,
     },
-    'aria-label': label,
+    'aria-label':
+      candidates === null ? label : `${label} · ${t('ux.candidates', { n: candidates })}`,
   };
   if (!options.demo) {
     attrs.type = 'button';
@@ -1537,6 +1721,14 @@ function gfMainCard(player, index, options = {}) {
       h('span', { class: 'gf-badge-symbol', 'aria-hidden': 'true', text: color.symbol }),
       h('span', { text: value || t('sheet.none') }),
     ),
+    candidates === null
+      ? null
+      : h('span', {
+          class: 'gf-card-candidates',
+          'aria-hidden': 'true',
+          title: t('ux.candidates', { n: candidates }),
+          text: String(candidates),
+        }),
   );
 }
 
@@ -1558,9 +1750,18 @@ function gfTopBar(player, inert = false) {
       ),
     ),
     h(
-      'button',
-      { class: 'gf-menu-btn', type: 'button', 'aria-label': t('gf.menu'), onclick: openMenu },
-      h('span', { 'aria-hidden': 'true', text: '☰' }),
+      'div',
+      { class: 'gf-topbar-actions' },
+      h(
+        'button',
+        { class: 'gf-menu-btn gf-help-btn', type: 'button', 'aria-label': t('ux.help'), onclick: openRules },
+        h('span', { 'aria-hidden': 'true', text: '?' }),
+      ),
+      h(
+        'button',
+        { class: 'gf-menu-btn', type: 'button', 'aria-label': t('gf.menu'), onclick: openMenu },
+        h('span', { 'aria-hidden': 'true', text: '☰' }),
+      ),
     ),
   );
 }
@@ -1592,7 +1793,7 @@ function gfVisiblePanel(player) {
         'span',
         { class: `gf-visible-help-step${choosing ? ' is-active' : ''}` },
         h('span', { class: 'gf-visible-help-key', 'aria-hidden': 'true', text: '›' }),
-        h('span', { text: t('gf.chooseVisibleHint') }),
+        h('span', { text: t('ux.selectVisibleHint') }),
       ),
     ),
     h(
@@ -1651,7 +1852,7 @@ function gfFicheCell(n, player, visible) {
   const auto = visible.has(n);
   const manual = player.manual.includes(n);
   const current = app.game.clue?.tile === n;
-  const offPage = app.fichePage === 0 ? n > 40 : n <= 40;
+  const offPage = app.fichePage === 0 ? n > 30 : n <= 30;
   const classes = ['gf-cell', `gf-cell--${data.color.id}`];
   if (auto) classes.push('is-auto');
   if (manual) classes.push('is-manual');
@@ -1669,6 +1870,7 @@ function gfFicheCell(n, player, visible) {
       auto: auto ? t('sheet.auto') : '',
     }),
     'aria-pressed': String(auto || manual),
+    dataset: { focusKey: `fiche-${n}` },
   };
   if (auto) attrs.disabled = true;
   else attrs.onclick = () => gfToggleManual(n, player);
@@ -1693,7 +1895,8 @@ function gfFicheRow(color, colorIndex, player, visible, focus) {
   );
 }
 
-function gfFichePanel(player) {
+function gfFichePanel(player, options = {}) {
+  normalizeDraft(player);
   const game = app.game;
   const visible = visibleNumbersFor(game, player.id);
   const focus = getFicheFocus(game, player);
@@ -1724,6 +1927,7 @@ function gfFichePanel(player) {
         ),
       ),
     ),
+    options.draft ? gfDraftRow(player) : null,
     h(
       'div',
       { class: 'gf-fiche-grid' },
@@ -1737,8 +1941,13 @@ function gfFichePanel(player) {
       { class: 'gf-fiche-foot' },
       h(
         'button',
-        { class: 'gf-page-btn', type: 'button', onclick: toggleFichePage },
-        app.fichePage === 0 ? t('gf.pageNext') : t('gf.pagePrev'),
+        {
+          class: 'gf-page-btn',
+          type: 'button',
+          dataset: { focusKey: 'fiche-page' },
+          onclick: toggleFichePage,
+        },
+        app.fichePage === 0 ? t('ux.pageNext') : t('ux.pagePrev'),
       ),
       h(
         'button',
@@ -1748,6 +1957,7 @@ function gfFichePanel(player) {
           'aria-pressed': String(app.ficheOrder === 'hand'),
           'aria-label': t('gf.orderHandAria'),
           title: t('gf.orderHandAria'),
+          dataset: { focusKey: 'fiche-order' },
           onclick: toggleFicheOrder,
         },
         h('span', { class: 'gf-order-icon', 'aria-hidden': 'true', text: '⇅' }),
@@ -1758,6 +1968,7 @@ function gfFichePanel(player) {
         {
           class: 'gf-page-btn gf-clear-manual',
           type: 'button',
+          dataset: { focusKey: 'fiche-clear' },
           disabled: player.manual.length === 0,
           onclick: clearManualMarks,
         },
@@ -1780,7 +1991,7 @@ function gfFichePanel(player) {
         ),
       ),
     ),
-    h('p', { class: 'gf-fiche-hint', text: t('gf.crossHint') }),
+    h('p', { class: 'gf-fiche-hint', text: t('ux.crossHint') }),
   );
 }
 
@@ -1857,9 +2068,16 @@ function gfMainPanel(player) {
   const clue = game.clue;
   const compare = game.phase === PHASES.COMPARE_SLOT;
   const editable = !compare && game.phase !== PHASES.CHOOSE_CLUE;
+  const hintKey = {
+    [PHASES.REVEAL]: 'ux.hintReveal',
+    [PHASES.CHOOSE_TILE]: 'ux.hintChooseTile',
+    [PHASES.CHOOSE_CLUE]: 'ux.hintChooseClue',
+    [PHASES.COMPARE_SLOT]: 'ux.hintCompare',
+    [PHASES.END]: 'ux.hintEnd',
+  }[game.phase] ?? 'gf.tapHint';
   return h(
     'section',
-    { class: 'gf-panel gf-main-panel' },
+    { class: `gf-panel gf-main-panel${compare ? ' is-compare-mode' : ''}` },
     h(
       'div',
       { class: 'gf-panel-head' },
@@ -1873,6 +2091,7 @@ function gfMainPanel(player) {
           )
         : null,
     ),
+    compare ? h('p', { class: 'gf-mode-badge', text: t('ux.compareMode') }) : null,
     h('div', { class: 'gf-sortings' }, gfSortingClues(player, clue)),
     h(
       'div',
@@ -1882,9 +2101,11 @@ function gfMainPanel(player) {
       h('span', { class: 'gf-order-sign', 'aria-hidden': 'true', text: '+' }),
     ),
     h('div', { class: 'gf-comparisons' }, gfComparisonClues(player, clue)),
-    game.phase === PHASES.END ? h('div', { class: 'gf-result' }, renderClueResult()) : null,
+    game.phase === PHASES.END
+      ? h('div', { class: 'gf-result', role: 'status', 'aria-live': 'polite' }, renderClueResult())
+      : null,
     h('div', { class: 'gf-main-claim' }, gfGotFiveButton(player)),
-    h('p', { class: 'gf-main-hint', text: t('gf.tapHint') }),
+    h('p', { class: 'gf-main-hint', text: t(hintKey) }),
   );
 }
 
@@ -1897,7 +2118,7 @@ function gfGotFiveButton(player) {
       class: `gf-gotfive${complete ? ' is-ready' : ''}`,
       type: 'button',
       onclick: openClaim,
-      disabled: player.eliminated || player.hasClaimed,
+      disabled: player.eliminated || player.hasClaimed || !draftComplete(player),
     },
     h('span', { class: 'gf-gotfive-label', text: t('common.gotFive') }),
     h('span', { class: 'gf-gotfive-sep', 'aria-hidden': 'true', text: '·' }),
@@ -1913,7 +2134,20 @@ function gfBottomBar(player) {
     { class: 'gf-bottom' },
     h(
       'button',
-      { class: 'gf-end-turn', type: 'button', onclick: doEndTurn },
+      {
+        class: 'gf-end-turn',
+        type: 'button',
+        onclick: (event) => {
+          const button = event.currentTarget;
+          if (button.dataset.armed !== '1') {
+            button.dataset.armed = '1';
+            button.classList.add('is-armed');
+            button.querySelector('strong').textContent = t('ux.confirmEndTurn');
+            return;
+          }
+          doEndTurn();
+        },
+      },
       h('strong', { text: t('gf.endTurn') }),
       h('span', { text: t('gf.passTo', { name: nextPlayerName() }) }),
     ),
@@ -1971,7 +2205,7 @@ function gfInlineClue() {
         t('common.change'),
       ),
     ),
-    h('p', { class: 'gf-inline-hint', text: t('gf.chooseTileHint') }),
+    h('p', { class: 'gf-inline-hint', text: t('ux.selectTileHint') }),
     h(
       'div',
       { class: 'gf-clue-actions' },
@@ -2124,6 +2358,8 @@ function gfMenuDrawer(player) {
       'div',
       { class: 'gf-menu-actions' },
       h('button', { class: 'gf-btn', type: 'button', onclick: openRules }, t('common.rules')),
+      h('button', { class: 'gf-btn', type: 'button', onclick: openTutorial }, t('home.tutorial')),
+      h('button', { class: 'gf-btn', type: 'button', onclick: quitGame }, t('ux.quit')),
     ),
   );
 }
@@ -2155,6 +2391,7 @@ function renderTurn() {
     h(
       'div',
       { class: 'gf-turn-grid', inert: overlayOpen ? true : null },
+      gfSteps(),
       gfFichePanel(player),
       h(
         'div',
@@ -2560,168 +2797,9 @@ function draftComplete(player) {
   return player.draft.length === 5 && player.draft.every((value) => value !== '');
 }
 
-function syncDraftClaim(player) {
-  const button = document.querySelector('.draft-claim');
-  if (!button) return;
-  button.disabled =
-    !draftComplete(player) || player.eliminated || player.hasClaimed;
-}
 
-function syncDraftSelects(player) {
-  normalizeDraft(player);
-  for (const select of document.querySelectorAll('.draft-select')) {
-    const index = Number(select.dataset.index);
-    const { candidates, options } = draftOptions(player, index);
-    select.replaceChildren(...options);
-    select.disabled = candidates.length <= 1;
-  }
-  syncDraftClaim(player);
-}
 
-function renderSheet(player, options = {}) {
-  const { focus = null, embedded = false, claimable = false } = options;
-  const game = app.game;
-  const visible = visibleNumbersFor(game, player.id);
-  normalizeDraft(player);
-  const draft = h(
-    'div',
-    { class: 'draft-row' },
-    Array.from({ length: 5 }, (_, index) => {
-      const color = tile(player.stand[index]).color;
-      const { candidates, options: selectOptions } = draftOptions(player, index);
-      const label = t('sheet.draftAria', {
-        ordinal: ordinal(index + 1),
-        color: colorName(color),
-      });
-      return h(
-        'select',
-        {
-          class: 'draft-select',
-          style: { '--draft-color': color.hex },
-          'data-index': String(index),
-          'aria-label': label,
-          title: t('sheet.draftTitle', {
-            ordinal: ordinal(index + 1),
-            color: colorName(color),
-          }),
-          disabled: candidates.length <= 1,
-          onchange: (event) => {
-            player.draft[index] = event.target.value;
-            persist();
-            syncDraftClaim(player);
-          },
-        },
-        selectOptions,
-      );
-    }),
-  );
 
-  const rows = COLORS.map((color, colorIndex) => {
-    const isFocus = focus?.colorIndex === colorIndex;
-    return h(
-      'div',
-      { class: `sheet-row${isFocus ? ' is-focus' : ''}` },
-      h(
-        'div',
-        { class: 'sheet-cells' },
-        tilesForColor(colorIndex).map((cellTile) => {
-          const auto = visible.has(cellTile.n);
-          const manual = player.manual.includes(cellTile.n);
-          const classes = `cell${auto ? ' is-auto' : ''}${manual ? ' is-manual' : ''}`;
-          const attrs = {
-            class: classes,
-            type: 'button',
-            'aria-label': t('sheet.cellAria', {
-              n: cellTile.n,
-              color: colorName(color),
-              dots: cellTile.dots,
-              s: cellTile.dots > 1 ? 's' : '',
-              auto: auto ? t('sheet.auto') : '',
-            }),
-            'aria-pressed': auto ? 'true' : String(manual),
-            style: { '--cell-bg': color.hex, '--cell-ink': color.ink },
-          };
-          if (!auto) {
-            attrs.onclick = (event) => toggleManual(cellTile.n, event.currentTarget, player);
-          } else {
-            attrs.disabled = true;
-          }
-          return h('button', attrs, h('span', { class: 'cell-num', text: String(cellTile.n) }), dotsEl(cellTile.dots));
-        }),
-      ),
-    );
-  });
-
-  const context = focus
-    ? h(
-        'div',
-        { class: `fiche-context fiche-context--${focus.tone}` },
-        h(
-          'span',
-          {
-            class: `result-badge${focus.tone === 'yes' ? ' result-badge--yes' : focus.tone === 'no' ? ' result-badge--no' : ''}`,
-            text: focus.label,
-          },
-        ),
-        h('span', { text: focus.text }),
-      )
-    : null;
-
-  return h(
-    'section',
-    { class: `card sheet-card${embedded ? ' sheet-card--embedded' : ''}` },
-    embedded
-      ? null
-      : h('div', { class: 'section-head' },
-          h('h2', { text: t('sheet.title') }),
-        ),
-    context,
-    h('div', { class: 'draft-block' },
-      h('h3', { class: 'subtitle', text: t('sheet.draft') }),
-      h(
-        'div',
-        { class: 'draft-line' },
-        draft,
-        claimable
-          ? h(
-              'button',
-              {
-                class: 'btn btn--claim draft-claim',
-                type: 'button',
-                onclick: openClaim,
-                disabled:
-                  !draftComplete(player) || player.eliminated || player.hasClaimed,
-              },
-              t('common.gotFive'),
-            )
-          : null,
-      ),
-    ),
-    h('div', { class: 'sheet-grid' }, rows),
-    h('div', { class: 'sheet-actions' },
-      h('button', {
-        class: 'btn btn--ghost',
-        type: 'button',
-        onclick: () => {
-          player.manual = [];
-          persist();
-          render();
-        },
-      }, t('sheet.clear')),
-    ),
-  );
-}
-
-function toggleManual(n, cell, player) {
-  const set = new Set(player.manual);
-  if (set.has(n)) set.delete(n);
-  else set.add(n);
-  player.manual = [...set].sort((a, b) => a - b);
-  cell.classList.toggle('is-manual', set.has(n));
-  cell.setAttribute('aria-pressed', String(set.has(n)));
-  persist();
-  syncDraftSelects(player);
-}
 
 function renderJournalSection() {
   const game = app.game;
@@ -2764,7 +2842,18 @@ function renderGameOver() {
 
   const actions = [
     h('button', { class: 'btn btn--primary btn--wide', type: 'button', onclick: openReview }, t('gameover.review')),
-    h('button', { class: 'btn btn--secondary btn--wide', type: 'button', onclick: replay }, t('gameover.replay')),
+    h(
+      'button',
+      {
+        class: 'btn btn--secondary btn--wide',
+        type: 'button',
+        onclick: () => {
+          if (!window.confirm(t('ux.confirmReplay'))) return;
+          replay();
+        },
+      },
+      t('gameover.replay'),
+    ),
     h('button', { class: 'btn btn--ghost btn--wide', type: 'button', onclick: requestNewGame }, t('gameover.newGame')),
     h('button', { class: 'btn btn--ghost btn--wide', type: 'button', onclick: goHome }, t('gameover.home')),
   ];
@@ -3110,6 +3199,7 @@ function renderReviewPov(game, steps, stepIndex, step, pov, stepGame) {
   const goToStep = (index) => {
     app.reviewStep = Math.max(0, Math.min(steps.length - 1, index));
     render();
+    focusSelector('.review-step-range');
   };
 
   return h(
@@ -3203,6 +3293,15 @@ function renderReviewPov(game, steps, stepIndex, step, pov, stepGame) {
         '»',
       ),
     ),
+    h('input', {
+      class: 'review-step-range',
+      type: 'range',
+      min: '0',
+      max: String(Math.max(0, steps.length - 1)),
+      value: String(stepIndex),
+      'aria-label': t('review.step'),
+      onchange: (event) => goToStep(Number(event.target.value)),
+    }),
     h(
       'div',
       { class: 'review-sheet-head' },
@@ -3222,7 +3321,6 @@ function openReview() {
   app.screen = 'review';
   app.privacy = false;
   app.claimOpen = false;
-  app.ficheOpen = false;
   const steps = reviewSteps(app.game);
   app.reviewStep = steps.length - 1;
   app.reviewPov = app.game.winner ?? app.game.players[0]?.id ?? null;
@@ -3344,7 +3442,6 @@ function replay() {
   const game = createGame({ names, kinds, seed: randomSeed(), startingPlayer });
   app.game = game;
   app.claimOpen = false;
-  app.ficheOpen = false;
   app.selectedTile = null;
   app.notice = null;
   app.botPlayerId = null;
@@ -3389,9 +3486,17 @@ function buildClaimDialog() {
   const player = currentPlayer(game);
   const error = h('p', { class: 'form-error', role: 'alert', hidden: true });
   let submitButton = null;
+  const mismatch = h('p', { class: 'form-error gf-claim-mismatch', role: 'alert', hidden: true });
+  const claimValid = () => {
+    const numbers = inputs.map((input) => Number(input.value.trim()));
+    if (!isValidClaimNumbers(numbers)) return false;
+    return numbers.every(
+      (n, index) => tile(n).colorIndex === tile(player.stand[index]).colorIndex,
+    );
+  };
   const syncClaim = () => {
     const numbers = inputs.map((input) => Number(input.value.trim()));
-    if (submitButton) submitButton.disabled = !isValidClaimNumbers(numbers);
+    if (submitButton) submitButton.disabled = !claimValid();
     const filled = inputs.filter((input) => input.value.trim() !== '').length;
     const count = document.querySelector('.gf-claim-modal .gf-claim-count');
     if (count) count.textContent = t('gf.claimCount', { n: filled });
@@ -3399,6 +3504,15 @@ function buildClaimDialog() {
     badges.forEach((badge, index) => {
       badge.textContent = inputs[index]?.value.trim() || t('sheet.none');
     });
+    const wrongColor = numbers.some(
+      (n, index) =>
+        Number.isInteger(n) &&
+        n >= 1 &&
+        n <= 60 &&
+        tile(n).colorIndex !== tile(player.stand[index]).colorIndex,
+    );
+    mismatch.hidden = !wrongColor;
+    mismatch.textContent = wrongColor ? t('ux.colorMismatch') : '';
   };
   const inputs = Array.from({ length: 5 }, (_, index) =>
     h('input', {
@@ -3407,7 +3521,10 @@ function buildClaimDialog() {
       inputmode: 'numeric',
       maxlength: '2',
       value: player.draft[index] ?? '',
-      'aria-label': t('claim.input', { n: index + 1 }),
+      'aria-label': t('ux.slotLabel', {
+        n: index + 1,
+        color: colorName(tile(player.stand[index]).color),
+      }),
       required: true,
       oninput: (event) => {
         const value = event.target.value.replace(/\D/g, '').slice(0, 2);
@@ -3425,7 +3542,7 @@ function buildClaimDialog() {
     {
       class: 'btn btn--primary',
       type: 'submit',
-      disabled: !isValidClaimNumbers(inputs.map((input) => Number(input.value.trim()))),
+      disabled: !claimValid(),
     },
     t('claim.submit'),
   );
@@ -3439,7 +3556,7 @@ function buildClaimDialog() {
         onsubmit: (event) => {
           event.preventDefault();
           const numbers = inputs.map((input) => Number(input.value.trim()));
-          if (!isValidClaimNumbers(numbers)) {
+          if (!claimValid()) {
             error.hidden = false;
             error.textContent = t('claim.invalid');
             return;
@@ -3449,6 +3566,7 @@ function buildClaimDialog() {
             const next = claim(game, numbers);
             app.game = next;
             app.claimOpen = false;
+            app.undoStack = [];
             persist();
             if (next.phase === PHASES.GAME_OVER) {
               app.screen = 'gameover';
@@ -3458,13 +3576,12 @@ function buildClaimDialog() {
               render();
             } else {
               app.selectedTile = null;
-              app.ficheOpen = false;
               app.notice = t('pass.eliminatedNotice', { name: player.name });
               enterCurrentTurn();
             }
           } catch (err) {
             error.hidden = false;
-            error.textContent = err.message;
+            error.textContent = errorMessage(err);
           }
         },
       },
@@ -3476,7 +3593,23 @@ function buildClaimDialog() {
       ),
       h('p', { class: 'gf-claim-count', text: t('gf.claimCount', { n: filled }) }),
       h('p', { class: 'gf-claim-note', text: t('gf.claimNote') }),
-      h('div', { class: 'claim-inputs' }, inputs),
+      h(
+        'div',
+        { class: 'claim-inputs' },
+        inputs.map((input, index) =>
+          h(
+            'label',
+            { class: 'claim-field' },
+            h('span', {
+              class: 'claim-color',
+              style: { '--claim-color': tile(player.stand[index]).color.hex },
+              text: colorName(tile(player.stand[index]).color),
+            }),
+            input,
+          ),
+        ),
+      ),
+      mismatch,
       error,
       h(
         'div',
@@ -3495,33 +3628,16 @@ function buildClaimDialog() {
   return dialog;
 }
 
-function buildFicheDialog() {
-  const game = app.game;
-  const player = currentPlayer(game);
-  const focus = getFicheFocus(game, player);
-  const dialog = h(
-    'dialog',
-    { class: 'fiche-modal', 'aria-labelledby': 'fiche-title' },
-    h(
-      'div',
-      { class: 'fiche-modal-inner' },
-      h(
-        'div',
-        { class: 'fiche-modal-head' },
-        h('h2', { id: 'fiche-title', text: t('dock.fiche') }),
-        h('button', { class: 'btn btn--ghost', type: 'button', onclick: closeFiche }, t('common.close')),
-      ),
-      renderSheet(player, { focus, embedded: true }),
-    ),
-  );
-  dialog.addEventListener('cancel', (event) => {
-    event.preventDefault();
-    closeFiche();
-  });
-  return dialog;
-}
 
 function render() {
+  const previousScreen = app.screen;
+  const scrollY = window.scrollY;
+  const focusKey = document.activeElement?.dataset?.focusKey ?? null;
+  const guideTimes = [...root.querySelectorAll('.is-guiding')].map((node) =>
+    typeof node.getAnimations === 'function'
+      ? node.getAnimations().map((animation) => animation.currentTime)
+      : [],
+  );
   if (app.langOpen && app.langScreen !== app.screen) app.langOpen = false;
   document.documentElement.lang = getLanguage();
   if (app.screen === 'turn' && app.privacy) app.screen = 'pass';
@@ -3532,7 +3648,7 @@ function render() {
 
   document.body.classList.toggle(
     'gf-no-scroll',
-    app.screen === 'turn' && (gfHasOverlay() || app.claimOpen || app.ficheOpen),
+    app.screen === 'turn' && (gfHasOverlay() || app.claimOpen),
   );
 
   root.replaceChildren();
@@ -3592,12 +3708,6 @@ function render() {
     dialog.showModal();
     dialog.querySelector('input')?.focus();
   }
-  if (app.ficheOpen && app.screen === 'turn') {
-    const dialog = buildFicheDialog();
-    root.append(dialog);
-    dialog.showModal();
-  }
-
   if (app.screen === 'turn') {
     const overlay = root.querySelector('.gf-overlay');
     if (overlay) {
@@ -3608,6 +3718,28 @@ function render() {
         target?.focus();
       });
     }
+  }
+
+  // shortcut: animation phase is only kept when the guiding elements are unchanged; upgrade
+  // to keyed nodes if a future phase adds or removes guides mid-render.
+  if (guideTimes.length) {
+    const guides = [...root.querySelectorAll('.is-guiding')];
+    if (guides.length === guideTimes.length) {
+      guides.forEach((node, nodeIndex) => {
+        if (typeof node.getAnimations !== 'function') return;
+        node.getAnimations().forEach((animation, animationIndex) => {
+          const time = guideTimes[nodeIndex]?.[animationIndex];
+          if (typeof time === 'number') animation.currentTime = time;
+        });
+      });
+    }
+  }
+
+  renderUndoToast();
+  if (previousScreen === app.screen) window.scrollTo(0, scrollY);
+  else window.scrollTo(0, 0);
+  if (focusKey) {
+    root.querySelector(`[data-focus-key="${focusKey}"]`)?.focus({ preventScroll: true });
   }
 }
 
@@ -3675,8 +3807,17 @@ document.addEventListener('click', (event) => {
 });
 
 document.addEventListener('keydown', (event) => {
+  if (app.screen === 'review' && app.game && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+    if (event.target instanceof HTMLInputElement) return;
+    event.preventDefault();
+    const steps = reviewSteps(app.game);
+    const delta = event.key === 'ArrowRight' ? 1 : -1;
+    app.reviewStep = Math.max(0, Math.min(steps.length - 1, (app.reviewStep ?? 0) + delta));
+    render();
+    return;
+  }
   if (event.key !== 'Escape') return;
-  if (app.claimOpen || app.ficheOpen) return;
+  if (app.claimOpen) return;
 
   if (app.menuOpen) {
     event.preventDefault();

@@ -5639,3 +5639,221 @@ body.gf-no-scroll {
   border-color: rgba(255, 249, 240, 0.2);
   color: var(--gf-muted);
 }
+
+
+/* ------------------------------------------------------------------
+   UX pass — undo, steps, compare mode, candidates, legibility, review
+   ------------------------------------------------------------------ */
+
+.gf-undo-toast {
+  position: fixed;
+  z-index: 60;
+  bottom: calc(96px + env(safe-area-inset-bottom));
+  left: 50%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(245, 196, 81, 0.5);
+  border-radius: 12px;
+  color: #fff9f0;
+  background: #2a1740;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  font-size: 0.8rem;
+  transform: translateX(-50%);
+}
+
+.gf-undo-label {
+  white-space: nowrap;
+}
+
+.gf-undo-btn,
+.gf-undo-close {
+  min-height: 32px;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 249, 240, 0.35);
+  border-radius: 8px;
+  color: #fff9f0;
+  background: transparent;
+  font: inherit;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.gf-undo-btn {
+  border-color: #f5c451;
+  color: #f5c451;
+}
+
+.gf-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gf-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 0 6px;
+}
+
+.gf-step {
+  padding: 3px 8px;
+  border: 1px solid var(--gf-line);
+  border-radius: 999px;
+  color: var(--gf-muted);
+  font-size: 0.66rem;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.gf-step.is-done {
+  color: var(--gf-ink);
+  opacity: 0.7;
+}
+
+.gf-step.is-current {
+  border-color: var(--gf-yellow);
+  color: var(--gf-yellow);
+  background: rgba(245, 196, 81, 0.12);
+}
+
+.gf-mode-badge {
+  margin: 0 0 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  color: var(--gf-yellow-ink);
+  background: var(--gf-yellow);
+  font-size: 0.62rem;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  text-align: center;
+}
+
+.gf-main-panel.is-compare-mode {
+  border-color: var(--gf-yellow);
+}
+
+.gf-main-panel.is-compare-mode .gf-main-card {
+  outline: 2px dashed rgba(245, 196, 81, 0.8);
+  outline-offset: -4px;
+}
+
+.gf-card-candidates {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  padding: 0 3px;
+  border-radius: 4px;
+  color: #fff9f0;
+  background: rgba(26, 15, 34, 0.78);
+  font-size: 0.55rem;
+  font-weight: 900;
+  line-height: 1.5;
+}
+
+.gf-fiche-draft {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+  padding: 8px;
+  border: 1px solid var(--gf-line);
+  border-radius: 10px;
+}
+
+.gf-fiche-draft-label {
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.gf-fiche-draft .draft-row {
+  gap: 5px;
+}
+
+.home-continue-meta {
+  display: block;
+  margin-top: 3px;
+  font-size: 0.72rem;
+  font-weight: 500;
+  opacity: 0.75;
+}
+
+.bot-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+  padding: 10px 0 0;
+}
+
+.claim-field {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 0;
+  flex-direction: column;
+  gap: 4px;
+  align-items: center;
+}
+
+.claim-color {
+  padding: 2px 5px;
+  border-top: 3px solid var(--claim-color);
+  border-radius: 4px;
+  font-size: 0.62rem;
+  font-weight: 800;
+  white-space: nowrap;
+}
+
+.gf-claim-mismatch {
+  margin: 0;
+}
+
+.review-step-range {
+  width: 100%;
+  min-height: 32px;
+  margin: 8px 0;
+  accent-color: #f5c451;
+}
+
+/* Balanced 6/6 sheet pages on mobile; all 12 columns stay on desktop. */
+@media (max-width: 759px) {
+  .gf-fiche-row {
+    grid-template-columns: 10px repeat(6, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 760px) {
+  .gf-fiche-row {
+    grid-template-columns: 10px repeat(12, minmax(0, 1fr));
+  }
+}
+
+/* Point pips carry the comparison clue: keep them legible. */
+.gf-cell .dot,
+.gf-clue-pips .dot {
+  width: 5px;
+  height: 5px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gf-step,
+  .gf-undo-toast {
+    transition: none;
+  }
+}
+
+.gf-end-turn.is-armed {
+  background: #f5c451;
+}
+
+.gf-fiche-draft .draft-select {
+  min-height: 36px;
+}
+
+.gf-steps[aria-label] {
+  scroll-margin-top: 80px;
+}

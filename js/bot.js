@@ -5,7 +5,7 @@ const ACTION_LIMIT = 2000;
 
 export function buildBotView(game, playerId) {
   const player = game.players.find((candidate) => candidate.id === playerId);
-  if (!player) throw new Error('Joueur IA introuvable.');
+  if (!player) throw Object.assign(new Error('Joueur IA introuvable.'), { code: 'botPlayer' });
   return {
     playerId,
     phase: game.phase,
@@ -329,5 +329,5 @@ export function chooseBotAction(view) {
     return { type: 'endTurn' };
   }
 
-  throw new Error(`Phase IA inconnue : ${view.phase}`);
+  throw Object.assign(new Error('Phase IA inconnue.'), { code: 'botPhase' });
 }

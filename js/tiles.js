@@ -19,7 +19,7 @@ const BY_NUMBER = new Map(TILES.map((t) => [t.n, t]));
 
 export function tile(n) {
   const found = BY_NUMBER.get(n);
-  if (!found) throw new Error(`Tuile inconnue : ${n}`);
+  if (!found) throw Object.assign(new Error('Tuile inconnue.'), { code: 'unknownTile' });
   return found;
 }
 

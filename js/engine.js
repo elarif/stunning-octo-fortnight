@@ -14,6 +14,12 @@ function clone(state) {
   return structuredClone(state);
 }
 
+function fail(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
 function addLog(state, key, params = {}, type = 'info') {
   state.log.push({ turn: state.turn, key, params, type });
 }
@@ -95,7 +101,7 @@ export function isValidClaimNumbers(numbers) {
 
 function normalizeNames(names) {
   if (!Array.isArray(names) || names.length < 2 || names.length > 4) {
-    throw new Error('Il faut entre 2 et 4 joueurs.');
+    throw fail('players', 'Il faut entre 2 et 4 joueurs.');
   }
   return names.map((name, index) => {
     const clean = String(name ?? '').trim().slice(0, 20);
@@ -106,7 +112,7 @@ function normalizeNames(names) {
 function normalizeKinds(kinds, count) {
   if (kinds === undefined || kinds === null) return Array(count).fill('human');
   if (!Array.isArray(kinds) || kinds.length !== count) {
-    throw new Error('Types de joueurs invalides.');
+    throw fail('kinds', 'Types de joueurs invalides.');
   }
   return kinds.map((kind) => (kind === 'bot' ? 'bot' : 'human'));
 }
@@ -141,7 +147,7 @@ export function createGame({ names, kinds, seed = 0, startingPlayer = 0 }) {
       const n = shuffled.find(
         (candidate) => !used.has(candidate) && tile(candidate).colorIndex === colorIndex,
       );
-      if (n === undefined) throw new Error('Distribution impossible.');
+      if (n === undefined) throw fail('deal', 'Distribution impossible.');
       used.add(n);
       player.stand.push(n);
     }
@@ -156,7 +162,7 @@ export function createGame({ names, kinds, seed = 0, startingPlayer = 0 }) {
     const n = shuffled.find(
       (candidate) => !used.has(candidate) && tile(candidate).colorIndex === colorIndex,
     );
-    if (n === undefined) throw new Error('Distribution publique impossible.');
+    if (n === undefined) throw fail('publicDeal', 'Distribution publique impossible.');
     used.add(n);
     publicTiles.push(n);
   }
@@ -190,13 +196,13 @@ export function createGame({ names, kinds, seed = 0, startingPlayer = 0 }) {
 }
 
 export function reveal(state, colorIndex) {
-  if (state.phase !== PHASES.REVEAL) throw new Error('Action impossible maintenant.');
+  if (state.phase !== PHASES.REVEAL) throw fail('phase', 'Action impossible maintenant.');
   if (!Number.isInteger(colorIndex) || colorIndex < 0 || colorIndex >= COLORS.length) {
-    throw new Error('Couleur invalide.');
+    throw fail('color', 'Couleur invalide.');
   }
   const next = clone(state);
   const index = next.supply.findIndex((n) => tile(n).colorIndex === colorIndex);
-  if (index === -1) throw new Error('Plus de tuile de cette couleur dans la réserve.');
+  if (index === -1) throw fail('emptyColor', 'Plus de tuile de cette couleur dans la réserve.');
   const [n] = next.supply.splice(index, 1);
   next.publicTiles.push(n);
   next.publicTiles.sort((a, b) => a - b);
@@ -208,8 +214,8 @@ export function reveal(state, colorIndex) {
 }
 
 export function skipReveal(state) {
-  if (state.phase !== PHASES.REVEAL) throw new Error('Action impossible maintenant.');
-  if (state.supply.length !== 0) throw new Error('La réserve n’est pas vide.');
+  if (state.phase !== PHASES.REVEAL) throw fail('phase', 'Action impossible maintenant.');
+  if (state.supply.length !== 0) throw fail('supplyNotEmpty', 'La réserve n’est pas vide.');
   const next = clone(state);
   next.revealed = null;
   next.lastRevealed = null;
@@ -225,8 +231,8 @@ export function skipReveal(state) {
 }
 
 export function chooseTile(state, n) {
-  if (state.phase !== PHASES.CHOOSE_TILE) throw new Error('Action impossible maintenant.');
-  if (!state.publicTiles.includes(n)) throw new Error('Cette tuile n’est pas visible.');
+  if (state.phase !== PHASES.CHOOSE_TILE) throw fail('phase', 'Action impossible maintenant.');
+  if (!state.publicTiles.includes(n)) throw fail('tileNotVisible', 'Cette tuile n’est pas visible.');
   const next = clone(state);
   next.chosenTile = n;
   next.phase = PHASES.CHOOSE_CLUE;
@@ -234,9 +240,9 @@ export function chooseTile(state, n) {
 }
 
 export function chooseClue(state, type) {
-  if (state.phase !== PHASES.CHOOSE_CLUE) throw new Error('Action impossible maintenant.');
-  if (type !== 'sort' && type !== 'compare') throw new Error('Indice inconnu.');
-  if (state.chosenTile === null) throw new Error('Aucune tuile choisie.');
+  if (state.phase !== PHASES.CHOOSE_CLUE) throw fail('phase', 'Action impossible maintenant.');
+  if (type !== 'sort' && type !== 'compare') throw fail('clueType', 'Indice inconnu.');
+  if (state.chosenTile === null) throw fail('noTile', 'Aucune tuile choisie.');
 
   const next = clone(state);
   const player = currentPlayer(next);
@@ -257,7 +263,7 @@ export function chooseClue(state, type) {
 
 export function cancelClue(state) {
   if (state.phase !== PHASES.CHOOSE_CLUE && state.phase !== PHASES.COMPARE_SLOT) {
-    throw new Error('Aucun indice à annuler.');
+    throw fail('noClue', 'Aucun indice à annuler.');
   }
   const next = clone(state);
   next.phase = PHASES.CHOOSE_TILE;
@@ -267,11 +273,11 @@ export function cancelClue(state) {
 }
 
 export function chooseCompareSlot(state, slotIndex) {
-  if (state.phase !== PHASES.COMPARE_SLOT) throw new Error('Action impossible maintenant.');
+  if (state.phase !== PHASES.COMPARE_SLOT) throw fail('phase', 'Action impossible maintenant.');
   if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex > 4) {
-    throw new Error('Emplacement invalide.');
+    throw fail('slot', 'Emplacement invalide.');
   }
-  if (state.chosenTile === null) throw new Error('Aucune tuile choisie.');
+  if (state.chosenTile === null) throw fail('noTile', 'Aucune tuile choisie.');
 
   const next = clone(state);
   const player = currentPlayer(next);
@@ -299,7 +305,7 @@ export function chooseCompareSlot(state, slotIndex) {
 }
 
 export function endTurn(state) {
-  if (state.phase !== PHASES.END) throw new Error('Le tour ne peut pas encore se terminer.');
+  if (state.phase !== PHASES.END) throw fail('turnNotEnded', 'Le tour ne peut pas encore se terminer.');
   const next = clone(state);
   next.history.push(snapshot(next));
   resetTurnFields(next);
@@ -310,12 +316,12 @@ export function endTurn(state) {
 }
 
 export function claim(state, numbers) {
-  if (state.phase === PHASES.GAME_OVER) throw new Error('La partie est terminée.');
+  if (state.phase === PHASES.GAME_OVER) throw fail('gameOver', 'La partie est terminée.');
   if (!isValidClaimNumbers(numbers)) {
-    throw new Error('Annonce invalide : 5 numéros distincts, dans l’ordre croissant, entre 1 et 60.');
+    throw fail('claimInvalid', 'Annonce invalide : 5 numéros distincts, dans l’ordre croissant, entre 1 et 60.');
   }
   const player = currentPlayer(state);
-  if (player.eliminated || player.hasClaimed) throw new Error('Ce joueur ne peut plus annoncer.');
+  if (player.eliminated || player.hasClaimed) throw fail('claimForbidden', 'Ce joueur ne peut plus annoncer.');
 
   const next = clone(state);
   const claimant = currentPlayer(next);
